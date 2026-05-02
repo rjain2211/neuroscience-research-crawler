@@ -64,12 +64,13 @@ class PubMedClient:
     @with_backoff()
     @_rate_limit
     def _efetch(self, ids: List[str]) -> str:
-        params = {
+        # Use POST to avoid URI too long errors with many IDs
+        data = {
             "db": "pubmed",
             "id": ",".join(ids),
             "retmode": "xml",
         }
-        response = requests.get(f"{self.BASE_URL}efetch.fcgi", params=params)
+        response = requests.post(f"{self.BASE_URL}efetch.fcgi", data=data)
         response.raise_for_status()
         return response.text
 
@@ -89,8 +90,14 @@ class PubMedClient:
             return []
 
         logging.info(f"Found {len(id_list)} PubMed IDs. Fetching details...")
-        xml_data = self._efetch(id_list)
-        return self._parse_pubmed_xml(xml_data)
+        # Batch into chunks of 100 to avoid URI too long errors
+        papers = []
+        chunk_size = 100
+        for i in range(0, len(id_list), chunk_size):
+            chunk = id_list[i:i + chunk_size]
+            xml_data = self._efetch(chunk)
+            papers.extend(self._parse_pubmed_xml(xml_data))
+        return papers
 
     def _parse_pubmed_xml(self, xml_data: str) -> List[Paper]:
         papers = []
@@ -172,70 +179,172 @@ class PubMedClient:
                 continue
         return papers
 
-class BioRxivClient:
-    BASE_URL = "https://api.biorxiv.org/details/"
-    # BioRxiv API limits to 1 request per second typically, but let's be safe.
-    _rate_limit = RateLimiter(1) 
+class OpenAlexClient:
+    """Fetch preprints from bioRxiv/medRxiv via OpenAlex API.
+    
+    OpenAlex is an open scholarly meta-database that indexes bioRxiv and medRxiv
+    papers with rich metadata including abstracts, DOIs, and authors.
+    Rate limit: 10 req/s (no API key needed for basic usage).
+    """
+    BASE_URL = "https://api.openalex.org/works"
+    
+    # OpenAlex source IDs
+    SOURCES = {
+        "biorxiv": "S4306402567",   # bioRxiv (Cold Spring Harbor Laboratory)
+        "medrxiv": "S3005729997",   # medRxiv
+    }
+    
+    def __init__(self, config: dict = None):
+        self._rate_limit = 1 / 10  # 10 req/s, one at a time
+        self.last_request = 0.0
 
-    @with_backoff()
-    @_rate_limit
-    def fetch_papers(self, subject: str = "neuroscience", days: int = 30) -> List[Paper]:
-        # BioRxiv API for details doesn't directly support date filtering, 
-        # so we'll fetch and then filter.
-        # Max results per page for biorxiv is 100. We might need multiple calls.
+    def _throttle(self):
+        elapsed = time.time() - self.last_request
+        if elapsed < self._rate_limit:
+            time.sleep(self._rate_limit - elapsed)
+        self.last_request = time.time()
+
+    @with_backoff(max_retries=3, backoff_factor=1.5)
+    def _get(self, params: dict) -> dict:
+        self._throttle()
+        headers = {"User-Agent": "NeuroscienceCrawler/1.0 (mailto:example@example.com)"}
+        response = requests.get(self.BASE_URL, params=params, headers=headers, timeout=30)
+        response.raise_for_status()
+        return response.json()
+
+    def fetch_papers(
+        self,
+        keywords: List[str],
+        days: int = 30,
+        source: str = "biorxiv",
+    ) -> List[Paper]:
+        """Fetch papers from OpenAlex filtered by keyword and date."""
+        source_id = self.SOURCES.get(source)
+        if not source_id:
+            logging.warning(f"Unknown source '{source}'. Skipping.")
+            return []
+
+        today = datetime.now()
+        since_date = today - timedelta(days=days)
         
-        logging.info(f"Fetching BioRxiv papers for subject: '{subject}'")
+        # Search across all keywords in title_and_abstract
+        # OpenAlex uses spaces as OR, so we search for the broadest term
+        query = " ".join(keywords)
+        
+        params = {
+            "filter": f"primary_location.source.id:{source_id},from_publication_date:{since_date.strftime('%Y-%m-%d')}",
+            "sort": "publication_date:desc",
+            "per_page": 200,
+            "select": "id,doi,title,authorships,publication_date,abstract_inverted_index,primary_location,keywords",
+        }
+        
+        logging.info(f"Fetching {source} papers via OpenAlex (keywords: {keywords[:3]}...)")
         
         all_papers = []
-        offset = 0
-        limit = 100 # Max per request
+        page = 1
         
         while True:
-            url = f"{self.BASE_URL}{subject}/{offset}/{limit}"
+            params["page"] = page
             try:
-                response = requests.get(url)
-                response.raise_for_status()
-                data = response.json()
-            except requests.exceptions.RequestException as e:
-                logging.error(f"Error fetching BioRxiv data from {url}: {e}")
-                break # Exit on error
-            
-            if not data.get('collection'):
-                break # No more papers
-            
-            for item in data['collection']:
-                try:
-                    published_date = datetime.strptime(item['date'], '%Y-%m-%d')
-                    if (datetime.now() - published_date).days <= days:
-                        authors_full = item.get('authors', '').split(';')
-                        authors_formatted = [a.strip() for a in authors_full if a.strip()]
-
-                        paper = Paper(
-                            id=f"biorxiv-{item['doi']}" if item.get('doi') else f"biorxiv-{item['id']}",
-                            title=item.get('title', 'No Title'),
-                            authors=authors_formatted,
-                            abstract=item.get('abstract', 'No abstract available.'),
-                            source="bioRxiv",
-                            url=item.get('link', f"https://www.biorxiv.org/content/10.1101/{item['doi']}" if item.get('doi') else "No URL available."),
-                            published_date=published_date,
-                            keywords=[], # BioRxiv API doesn't readily provide keywords in this endpoint
-                            doi=item.get('doi'),
-                        )
-                        all_papers.append(paper)
-                except KeyError as e:
-                    logging.warning(f"Missing key in BioRxiv item: {e}. Skipping item.")
-                except ValueError as e:
-                    logging.warning(f"Date parsing error for BioRxiv item: {e}. Skipping item.")
-            
-            if len(data['collection']) < limit: # Reached end of results for this subject
+                data = self._get(params)
+            except Exception as e:
+                logging.error(f"OpenAlex request failed: {e}")
                 break
-            
-            offset += limit
-            # To avoid hitting rate limits, especially for subjects with many papers
-            time.sleep(self._rate_limit.interval) 
 
-        logging.info(f"Found {len(all_papers)} bioRxiv papers for '{subject}' within {days} days.")
+            results = data.get("results", [])
+            if not results:
+                break
+
+            for work in results:
+                try:
+                    paper = self._parse_work(work, source)
+                    if paper:
+                        all_papers.append(paper)
+                except Exception as e:
+                    logging.debug(f"Skipping work parse error: {e}")
+                    continue
+
+            meta = data.get("meta", {})
+            if page >= meta.get("count", 0) // meta.get("per_page", 200) + 1:
+                break
+            if len(results) < meta.get("per_page", 200):
+                break
+            page += 1
+
+        logging.info(f"Found {len(all_papers)} papers from {source} via OpenAlex")
         return all_papers
+
+    def _parse_work(self, work: dict, source: str) -> Optional[Paper]:
+        """Parse an OpenAlex Work into a Paper dataclass."""
+        title = work.get("title", "")
+        if not title:
+            return None
+
+        doi_raw = work.get("doi", "")
+        doi = doi_raw.replace("https://doi.org/", "") if doi_raw else None
+        
+        work_id = work.get("id", "")
+        paper_id = f"{source}-{doi}" if doi else f"{source}-{work_id.split('/')[-1]}"
+
+        # Parse authors
+        authors = []
+        for auth in work.get("authorships", []):
+            name = auth.get("author", {}).get("display_name", "")
+            if name:
+                authors.append(name)
+
+        # Parse abstract from inverted index
+        abstract = self._decode_abstract(work.get("abstract_inverted_index"))
+
+        # Parse date
+        pub_date_str = work.get("publication_date", "")
+        published_date = datetime.now()
+        if pub_date_str:
+            try:
+                published_date = datetime.strptime(pub_date_str, "%Y-%m-%d")
+            except ValueError:
+                try:
+                    published_date = datetime.strptime(pub_date_str, "%Y-%m")
+                except ValueError:
+                    pass
+
+        # Keywords from OpenAlex
+        keywords = []
+        for kw in work.get("keywords", []):
+            kw_name = kw.get("display_name", "")
+            if kw_name:
+                keywords.append(kw_name.lower())
+
+        # URL
+        if doi:
+            url = f"https://doi.org/{doi}"
+        else:
+            url = f"https://www.{source}.org/"
+
+        return Paper(
+            id=paper_id,
+            title=title,
+            authors=authors,
+            abstract=abstract,
+            source=source,
+            url=url,
+            published_date=published_date,
+            keywords=keywords,
+            doi=doi,
+        )
+
+    @staticmethod
+    def _decode_abstract(inverted_index: Optional[dict]) -> str:
+        """Decode OpenAlex's inverted-index abstract format to plain text."""
+        if not inverted_index:
+            return "No abstract available."
+        # Build a list of (position, word) pairs
+        word_positions = []
+        for word, positions in inverted_index.items():
+            for pos in positions:
+                word_positions.append((pos, word))
+        word_positions.sort(key=lambda x: x[0])
+        return " ".join(word for _, word in word_positions)
 
 
 def matches_keywords(paper: Paper, keywords: List[str]) -> bool:
@@ -262,16 +371,22 @@ def deduplicate(papers: List[Paper]) -> List[Paper]:
 class Crawler:
     def __init__(self):
         self.pubmed_client = PubMedClient()
-        self.biorxiv_client = BioRxivClient()
         self.papers_cache: List[Paper] = []
 
-    def crawl(self, keywords: List[str], days: int) -> List[Paper]:
+    def crawl(self, keywords: List[str], days: int = 30) -> List[Paper]:
         logging.info(f"Starting crawl with keywords: {keywords}, days: {days}")
+        
+        # PubMed
         pubmed_papers = self.pubmed_client.fetch_papers(term=" ".join(keywords), days=days)
-        biorxiv_papers = self.biorxiv_client.fetch_papers(subject="neuroscience", days=days) # BioRxiv is more subject-based
+        logging.info(f"Fetched {len(pubmed_papers)} from PubMed.")
 
-        all_new_papers = pubmed_papers + biorxiv_papers
-        logging.info(f"Fetched {len(pubmed_papers)} from PubMed and {len(biorxiv_papers)} from BioRxiv.")
+        # OpenAlex (replaces deprecated bioRxiv API)
+        openalex = OpenAlexClient()
+        biorxiv_papers = openalex.fetch_papers(keywords=keywords, days=days, source="biorxiv")
+        medrxiv_papers = openalex.fetch_papers(keywords=keywords, days=days, source="medrxiv")
+        logging.info(f"Fetched {len(biorxiv_papers)} from bioRxiv + {len(medrxiv_papers)} from medRxiv via OpenAlex.")
+
+        all_new_papers = pubmed_papers + biorxiv_papers + medrxiv_papers
 
         filtered_papers = [paper for paper in all_new_papers if matches_keywords(paper, keywords)]
         logging.info(f"Filtered to {len(filtered_papers)} papers matching keywords.")
