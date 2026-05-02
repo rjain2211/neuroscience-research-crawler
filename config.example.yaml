@@ -1,0 +1,29 @@
+# Neuroscience Research Crawler Configuration
+
+sources:
+  pubmed: true
+  biorxiv: true
+  medrxiv: false
+
+keywords:
+  - neuroscience
+  - cognitive neuroscience
+  - neural networks
+  - brain-computer interface
+  - neuroplasticity
+  - computational neuroscience
+  - neuroimaging
+  - EEG
+  - fMRI
+  - neurobiology
+
+max_results: 20
+days_back: 7
+
+output:
+  format: json  # json, csv, markdown
+  dir: ./output
+
+api:
+  host: 0.0.0.0
+  port: 5000
